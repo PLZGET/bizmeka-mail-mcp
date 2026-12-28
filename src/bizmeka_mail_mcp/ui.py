@@ -59,7 +59,7 @@ def header(console, host, port, bizmeka):
     name = "비즈메카 메일" if bizmeka else "메일"
     console.print()
     console.print(Panel(
-        f"📬 [bold]{name} 연결[/]\n[dim]읽기 전용 · {escape(host)}:{port}[/]",
+        f"📬 [bold]{name} 연결[/]\n[dim]조회와 초안 저장 · {escape(host)}:{port}[/]",
         border_style="cyan", padding=(0, 2), expand=False, width=56))
     if bizmeka:
         console.print(

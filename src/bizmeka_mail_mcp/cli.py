@@ -57,7 +57,7 @@ def logout():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="bizmeka-mail-mcp", description="비즈메카 메일 읽기 전용 MCP 서버 (비공식)")
+        prog="bizmeka-mail-mcp", description="비즈메카 메일 MCP 서버 (비공식)")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("setup", help="메일 계정을 확인하고 저장")
     p.add_argument("--host", default=DEFAULT_HOST, help=f"IMAP 서버 (기본: {DEFAULT_HOST})")

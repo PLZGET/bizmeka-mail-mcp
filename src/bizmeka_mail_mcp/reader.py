@@ -1,7 +1,8 @@
-"""읽기 전용 IMAP 접근.
+"""IMAP 접근.
 
 메일함은 항상 EXAMINE(읽기 전용)으로 열고 BODY.PEEK 으로만 읽는다.
 따라서 읽음 표시가 바뀌지 않으며, 삭제/이동/발송 기능은 없다.
+서버에 쓰는 동작은 임시보관함에 새 초안을 더하는 save_draft 하나뿐이다.
 """
 
 import base64
@@ -11,16 +12,22 @@ import imaplib
 import re
 import ssl
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, timedelta
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid, parsedate_to_datetime
 from html.parser import HTMLParser
 
 from . import account, attachments
 from .errors import LoginRejected, MailError
 
 TIMEOUT = 30
-FALLBACK_SCAN = 1000  # 서버가 못 찾을 때 헤더를 직접 비교할 최근 메일 수
+FALLBACK_SCAN = 1000  # 서버가 못 찾을 때 직접 비교할 최근 메일 수
+BODY_BYTES = 200 * 1024  # 본문 검색에서 메일마다 받을 앞부분. 큰 첨부는 받지 않는다
+BODY_BATCH = 100
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
-HEADER_ITEMS = "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE)])"
+HEADER_ITEMS = ("(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE "
+                "MESSAGE-ID IN-REPLY-TO REFERENCES)])")
+_header_cache = {}  # {(서버, 계정, 메일함, UIDVALIDITY): {uid: row}}. 디스크에는 남기지 않는다
 
 
 # --- 연결 -----------------------------------------------------------------
@@ -56,17 +63,28 @@ def close(conn):
 
 @contextmanager
 def session(folder=None):
-    conn = login(account.load())
+    acc = account.load()
+    conn = login(acc)
+    conn.known_headers = {}
     try:
         if folder is not None:
             typ, data = conn.select(quote(encode_utf7(folder)), readonly=True)
             if typ != "OK":
                 raise MailError(f"메일함을 열 수 없습니다: {folder} ({data!r})")
+            validity = conn.response("UIDVALIDITY")[1][0]
+            if validity:
+                key = (acc.host, acc.user, canonical(folder), validity)
+                conn.known_headers = _header_cache.setdefault(key, {})
         yield conn
     except (imaplib.IMAP4.error, OSError) as e:
         raise MailError(f"메일 서버 오류: {e}") from e
     finally:
         close(conn)
+
+
+def canonical(folder):
+    """INBOX 만은 대소문자를 구분하지 않는다. 비즈메카는 Inbox 로 알려준다."""
+    return "INBOX" if folder.upper() == "INBOX" else folder
 
 
 def quote(s):
@@ -208,26 +226,44 @@ def body_and_attachments(msg):
 
 # --- 조회 -----------------------------------------------------------------
 
-def folders():
-    with session() as conn:
-        typ, data = conn.list()
-        if typ != "OK":
-            raise MailError("메일함 목록을 가져오지 못했습니다.")
-    names = []
+def _list(conn):
+    """[(속성, 이름)] 을 돌려준다."""
+    typ, data = conn.list()
+    if typ != "OK":
+        raise MailError("메일함 목록을 가져오지 못했습니다.")
+    found = []
     for item in data:
-        if isinstance(item, tuple):  # 이름이 literal 로 온 경우
-            raw = item[1].decode("ascii", "replace")
-        elif item:
-            m = re.match(rb'\([^)]*\) (?:"(?:\\.|[^"])*"|NIL) (.+)$', item)
-            if not m:
-                continue
-            raw = m.group(1).decode("ascii", "replace").strip()
-            if raw.startswith('"'):
-                raw = re.sub(r"\\(.)", r"\1", raw[1:-1])
-        else:
+        line = item[0] if isinstance(item, tuple) else item
+        m = re.match(rb'\(([^)]*)\) (?:"(?:\\.|[^"])*"|NIL) (.+)$', line or b"")
+        if not m:
             continue
-        names.append(decode_utf7(raw))
-    return names
+        # 이름이 literal 로 오면 tuple 의 두 번째에 들어 있다.
+        raw = (item[1] if isinstance(item, tuple) else m[2]).decode("ascii", "replace").strip()
+        if raw.startswith('"'):
+            raw = re.sub(r"\\(.)", r"\1", raw[1:-1])
+        found.append((m[1].decode("ascii", "replace").lower().split(), canonical(decode_utf7(raw))))
+    return found
+
+
+def _special(conn, flag, default):
+    """\\Sent, \\Drafts 처럼 용도가 정해진 메일함의 이름."""
+    return next((name for flags, name in _list(conn) if flag in flags), default)
+
+
+def folders():
+    rows = []
+    with session() as conn:
+        for flags, name in _list(conn):
+            if "\\noselect" in flags:
+                continue
+            typ, data = conn.status(quote(encode_utf7(name)), "(MESSAGES UNSEEN)")
+            counts = dict(re.findall(rb"(MESSAGES|UNSEEN) (\d+)", data[0] or b"")) if typ == "OK" else {}
+            rows.append({
+                "name": name,
+                "messages": int(counts[b"MESSAGES"]) if b"MESSAGES" in counts else None,
+                "unread": int(counts[b"UNSEEN"]) if b"UNSEEN" in counts else None,
+            })
+    return rows
 
 
 def imap_date(s):
@@ -249,42 +285,78 @@ def _uids(conn, criteria, literal=None):
     return sorted(int(x) for x in b" ".join(d for d in data if d).split())
 
 
-def _headers(conn, uids):
-    """UID 목록의 헤더 요약을 최신순으로 돌려준다."""
+def _fetch(conn, uids, items):
+    """(uid, 메타데이터, 내용) 을 하나씩 돌려준다."""
     if not uids:
-        return []
-    typ, data = conn.uid("FETCH", ",".join(map(str, uids)), HEADER_ITEMS)
+        return
+    typ, data = conn.uid("FETCH", ",".join(map(str, uids)), items)
     if typ != "OK":
-        raise MailError("메일 목록을 가져오지 못했습니다.")
-    rows = []
+        raise MailError("메일을 가져오지 못했습니다.")
     for i, item in enumerate(data):
-        if not isinstance(item, tuple):
+        if isinstance(item, tuple):
+            # UID/FLAGS 는 내용 앞이나 뒤 어느 쪽에든 올 수 있다.
+            tail = data[i + 1] if i + 1 < len(data) and isinstance(data[i + 1], bytes) else b""
+            meta, content = item[0] + b" " + tail, item[1]
+        else:
+            meta, content = item or b"", b""
+        if uid := re.search(rb"UID (\d+)", meta):
+            yield int(uid[1]), meta, content
+
+
+def _unread(meta):
+    flags = re.search(rb"FLAGS \(([^)]*)\)", meta)
+    return b"\\Seen" not in (flags[1] if flags else b"")
+
+
+def _headers(conn, uids):
+    """UID 목록의 헤더 요약을 최신순으로 돌려준다. 이미 받은 헤더는 다시 받지 않는다."""
+    known = conn.known_headers
+    old = [u for u in uids if u in known]
+    for uid, meta, raw in _fetch(conn, [u for u in uids if u not in known], HEADER_ITEMS):
+        if not raw:
             continue
-        # UID/FLAGS 는 literal 앞이나 뒤 어느 쪽에든 올 수 있다.
-        tail = data[i + 1] if i + 1 < len(data) and isinstance(data[i + 1], bytes) else b""
-        meta = item[0] + b" " + tail
-        uid = re.search(rb"UID (\d+)", meta)
-        if not uid:
-            continue
-        flags = re.search(rb"FLAGS \(([^)]*)\)", meta)
         size = re.search(rb"RFC822\.SIZE (\d+)", meta)
-        msg = parse(item[1])
-        rows.append({
-            "uid": int(uid.group(1)),
+        msg = parse(raw)
+        known[uid] = {
+            "uid": uid,
             "date": header(msg, "Date"),
             "from": header(msg, "From"),
             "to": header(msg, "To"),
             "subject": header(msg, "Subject"),
-            "unread": b"\\Seen" not in (flags.group(1) if flags else b""),
-            "size_kb": round(int(size.group(1)) / 1024, 1) if size else None,
-        })
-    return sorted(rows, key=lambda r: -r["uid"])
+            "unread": _unread(meta),
+            "size_kb": round(int(size[1]) / 1024, 1) if size else None,
+            "_id": message_ids(msg, "Message-ID"),
+            "_refs": message_ids(msg, "In-Reply-To") | message_ids(msg, "References"),
+        }
+    for uid, meta, _ in _fetch(conn, old, "(UID FLAGS)"):  # 읽음 상태는 바뀔 수 있다
+        known[uid]["unread"] = _unread(meta)
+    return [known[u] for u in sorted(uids, reverse=True) if u in known]
+
+
+def message_ids(msg, name):
+    return set(re.findall(r"<[^<>\s]+>", header(msg, name)))
+
+
+def _public(row):
+    return {k: v for k, v in row.items() if not k.startswith("_")}
+
+
+def _search_bodies(conn, uids, needle):
+    """본문에 needle 이 있는 {uid: 앞뒤 문장}."""
+    found = {}
+    for i in range(0, len(uids), BODY_BATCH):
+        for uid, _, raw in _fetch(conn, uids[i:i + BODY_BATCH], f"(UID BODY.PEEK[]<0.{BODY_BYTES}>)"):
+            text = re.sub(r"\s+", " ", body_and_attachments(parse(raw))[0])
+            at = text.casefold().find(needle)
+            if at >= 0:
+                found[uid] = text[max(0, at - 40):at + len(needle) + 40]
+    return found
 
 
 def find(folder="INBOX", query="", field="subject", since="", before="",
          unread_only=False, limit=20):
     limit = max(1, min(limit, 100))
-    keys = {"subject": "SUBJECT", "from": "FROM", "to": "TO", "all": "TEXT"}
+    keys = {"subject": "SUBJECT", "from": "FROM", "to": "TO", "body": "BODY", "all": "TEXT"}
     if field not in keys:
         raise MailError(f"field 는 {', '.join(keys)} 중 하나여야 합니다.")
     criteria = []
@@ -296,31 +368,85 @@ def find(folder="INBOX", query="", field="subject", since="", before="",
         criteria.append("UNSEEN")
 
     with session(folder) as conn:
-        if not query:
+        if query:
+            try:
+                uids = _uids(conn, criteria + [keys[field]], query.encode())
+            except imaplib.IMAP4.abort:
+                raise
+            except imaplib.IMAP4.error:
+                uids = []
+        else:
             uids = _uids(conn, criteria or ["ALL"])
-            return {"total": len(uids), "messages": _headers(conn, uids[-limit:])}
+        if uids or not query:
+            return {"total": len(uids), "messages": [_public(r) for r in _headers(conn, uids[-limit:])]}
 
-        try:
-            uids = _uids(conn, criteria + [keys[field]], query.encode())
-        except imaplib.IMAP4.abort:
-            raise
-        except imaplib.IMAP4.error:
-            uids = []
-        if uids:
-            return {"total": len(uids), "messages": _headers(conn, uids[-limit:])}
-
-        # 비즈메카는 SUBJECT/TEXT 검색에 항상 0건을 돌려주므로 헤더를 직접 비교한다.
+        # 비즈메카는 SUBJECT/BODY/TEXT 검색에 항상 0건을 돌려주므로 직접 비교한다.
         recent = _uids(conn, criteria or ["ALL"])[-FALLBACK_SCAN:]
+        needle = re.sub(r"\s+", " ", query).strip().casefold()
+        cols = {"all": ["subject", "from", "to"], "body": []}.get(field, [field])
         rows = _headers(conn, recent)
-        cols = ["subject", "from", "to"] if field == "all" else [field]
-        q = query.casefold()
-        hits = [r for r in rows if any(q in r[c].casefold() for c in cols)]
+        hits = {r["uid"]: _public(r) for r in rows if any(needle in r[c].casefold() for c in cols)}
+        if field in ("body", "all"):
+            snippets = _search_bodies(conn, [u for u in recent if u not in hits], needle)
+            hits |= {r["uid"]: _public(r) | {"snippet": snippets[r["uid"]]}
+                     for r in rows if r["uid"] in snippets}
         return {
             "total": len(hits),
-            "messages": hits[:limit],
-            "note": f"서버 검색 결과가 없어 최근 {len(recent)}통의 "
-                    f"{'/'.join(cols)}만 직접 비교했습니다. 본문은 확인하지 못했습니다.",
+            "messages": [hits[u] for u in sorted(hits, reverse=True)[:limit]],
+            "note": f"서버 검색 결과가 없어 조건에 맞는 최근 {len(recent)}통을 직접 비교했습니다.",
         }
+
+
+# --- 대화 -----------------------------------------------------------------
+
+def bare_subject(subject):
+    return re.sub(r"^(?:\s*(?:re|fw|fwd|회신|전달)\s*:)+", "", subject, flags=re.I).strip().casefold()
+
+
+def _when(row):
+    try:
+        return parsedate_to_datetime(row["date"])
+    except (TypeError, ValueError):
+        return None
+
+
+def thread(uid, folder="INBOX", days=30):
+    folder = canonical(folder)
+    with session(folder) as conn:
+        sent = _special(conn, "\\sent", "Sent")
+        start = next(iter(_headers(conn, [uid])), None)
+    if not start:
+        raise MailError(f"메일을 찾을 수 없습니다: {folder} / UID {uid}")
+    start = {"folder": folder} | start
+    criteria = ["ALL"]
+    if when := _when(start):
+        first, last = when.date() - timedelta(days), when.date() + timedelta(days + 1)
+        criteria = ["SINCE", imap_date(first.isoformat()), "BEFORE", imap_date(last.isoformat())]
+    rows = [start]
+    for name in dict.fromkeys([folder, "INBOX", sent]):
+        with session(name) as conn:
+            uids = _uids(conn, criteria)[-FALLBACK_SCAN:]
+            rows += [r for r in ({"folder": name} | r for r in _headers(conn, uids))
+                     if (r["folder"], r["uid"]) != (folder, uid)]
+
+    ids, members = start["_id"] | start["_refs"], []
+    while True:  # 서로 가리키는 메일이 더 나오지 않을 때까지 넓힌다
+        more = [r for r in rows if r not in members and (r is start or ids & (r["_id"] | r["_refs"]))]
+        if not more:
+            break
+        members += more
+        for r in more:
+            ids |= r["_id"] | r["_refs"]
+    result = {}
+    if len(members) == 1:
+        subject = bare_subject(start["subject"])
+        same = [r for r in rows if subject and bare_subject(r["subject"]) == subject]
+        # 매일 같은 제목으로 오는 알림을 묶지 않도록 답장이나 전달이 있을 때만 쓴다.
+        if any(r["subject"].strip().casefold() != subject for r in same):
+            members = same
+            result["note"] = "답장 연결 정보가 없어 제목이 같은 메일을 묶었습니다. 다른 대화가 섞일 수 있습니다."
+    members.sort(key=lambda r: when.timestamp() if (when := _when(r)) else 0)
+    return {"total": len(members), "messages": [_public(r) for r in members]} | result
 
 
 def _content(part):
@@ -365,3 +491,43 @@ def save_attachment(uid, index, folder="INBOX"):
     data = _content(part)
     path = attachments.save(name, data)
     return {"path": str(path), "size_kb": round(len(data) / 1024, 1)}
+
+
+# --- 초안 -----------------------------------------------------------------
+
+def save_draft(body, to="", subject="", cc="", reply_to_uid=0, folder="INBOX"):
+    """임시보관함에 새 초안을 더한다. 보내지 않으며 기존 메일은 건드리지 않는다."""
+    user = account.load().user
+    draft = EmailMessage(policy=email.policy.SMTP)
+    if reply_to_uid:
+        original = _message(reply_to_uid, folder)
+        to = to or header(original, "Reply-To") or header(original, "From")
+        old_subject = header(original, "Subject")
+        subject = subject or (old_subject if re.match(r"\s*re\s*:", old_subject, re.I) else f"RE: {old_subject}")
+        if message_id := header(original, "Message-ID"):
+            draft["In-Reply-To"] = message_id
+            draft["References"] = f"{header(original, 'References')} {message_id}".strip()
+        body += (
+            "\n\n-----Original Message-----\n"
+            f"From: {header(original, 'From')}\nSent: {header(original, 'Date')}\n"
+            f"To: {header(original, 'To')}\nSubject: {old_subject}\n\n"
+            f"{body_and_attachments(original)[0]}")
+    try:
+        draft["From"] = user
+        if to:
+            draft["To"] = to
+        if cc:
+            draft["Cc"] = cc
+        draft["Subject"] = subject
+    except (ValueError, IndexError) as e:
+        raise MailError(f"받는사람이나 제목 형식이 잘못됐습니다: {e}") from None
+    draft["Date"] = formatdate(localtime=True)
+    draft["Message-ID"] = make_msgid(domain=user.rpartition("@")[2])  # 기본값은 PC 이름을 넣는다
+    draft.set_content(body)
+    with session() as conn:
+        drafts = _special(conn, "\\drafts", "Drafts")
+        typ, data = conn.append(quote(encode_utf7(drafts)), "(\\Draft \\Seen)", None, draft.as_bytes())
+        if typ != "OK":
+            raise MailError(f"초안을 저장하지 못했습니다: {data!r}")
+    return {"folder": drafts, "to": to, "cc": cc, "subject": subject,
+            "note": "보내지 않았습니다. 웹메일의 임시보관함에서 확인하고 직접 보내야 합니다."}

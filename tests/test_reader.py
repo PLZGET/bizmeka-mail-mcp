@@ -35,8 +35,16 @@ MAILS = {
     ).encode("cp949"),
     2: (
         b"From: b@example.com\r\nTo: me@example.com\r\nSubject: " + "날것 한글".encode("cp949")
-        + b"\r\nDate: Mon, 28 Dec 2026 10:00:00 +0900\r\n"
+        + b"\r\nDate: Mon, 28 Dec 2026 10:00:00 +0900\r\nMessage-ID: <two@example.com>\r\n"
         b"Content-Type: text/plain; charset=utf-8\r\n\r\n" + "본문".encode()
+    ),
+}
+
+SENT = {
+    7: (
+        b"From: me@example.com\r\nTo: b@example.com\r\nSubject: RE: hi\r\n"
+        b"Date: Mon, 28 Dec 2026 11:00:00 +0900\r\nMessage-ID: <seven@example.com>\r\n"
+        b"In-Reply-To: <two@example.com>\r\n\r\nok"
     ),
 }
 
@@ -72,23 +80,31 @@ class FakeImap(socketserver.StreamRequestHandler):
             self.send(tag + b" OK done\r\n")
 
     def reply(self, cmd, literal):
+        mails = SENT if getattr(self, "box", b"") == b'"Sent"' else MAILS
         if cmd.startswith(b"CAPABILITY"):
             self.send(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n")
         elif cmd.startswith(b"LIST"):
             name = reader.encode_utf7("개인 & 메일함").encode()
-            self.send(b'* LIST () "/" "INBOX"\r\n* LIST () "/" "' + name + b'"\r\n')
+            self.send(b'* LIST () "/" "Inbox"\r\n* LIST () "/" "' + name + b'"\r\n'
+                      b'* LIST (\\Noselect) "/" "x"\r\n* LIST (\\Sent) "/" "Sent"\r\n'
+                      b'* LIST (\\Drafts) "/" "Drafts"\r\n')
+        elif cmd.startswith(b"STATUS"):
+            self.send(b'* STATUS "INBOX" (MESSAGES 2 UNSEEN 1)\r\n')
         elif cmd.startswith(b"EXAMINE"):
-            self.send(b"* 2 EXISTS\r\n")
+            self.box = cmd.split(b" ", 1)[1]
+            self.send(b"* 2 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n")
         elif b"SEARCH" in cmd:
-            found = b" 1 2" if not literal else b" 1" if self.search_mode == "ok" else b""
+            found = b"".join(b" %d" % u for u in mails) if not literal else b" 1" if self.search_mode == "ok" else b""
             self.send(b"* SEARCH" + found + b"\r\n")
         elif b"FETCH" in cmd:
             for uid in map(int, re.search(rb"FETCH ([\d,]+)", cmd)[1].split(b",")):
-                if uid in MAILS:
-                    self.fetch(uid, b"HEADER" in cmd)
+                if uid in mails and b"BODY" not in cmd:
+                    self.send(b"* 1 FETCH (UID %d FLAGS (\\Seen))\r\n" % uid)
+                elif uid in mails:
+                    self.fetch(uid, mails[uid], b"HEADER" in cmd)
 
-    def fetch(self, uid, header_only):
-        n, raw = b"%d" % uid, MAILS[uid]
+    def fetch(self, uid, raw, header_only):
+        n = b"%d" % uid
         if not header_only:
             self.send(b"* " + n + b" FETCH (UID " + n + b" BODY[] {%d}\r\n" % len(raw) + raw + b")\r\n")
             return
@@ -97,7 +113,7 @@ class FakeImap(socketserver.StreamRequestHandler):
         if uid == 1:  # 메타데이터가 본문 앞에 오는 서버와 뒤에 오는 서버 모두 확인
             self.send(b"* 1 FETCH (UID 1 FLAGS (\\Seen) RFC822.SIZE 2048 " + body + b")\r\n")
         else:
-            self.send(b"* 2 FETCH (" + body + b" UID 2 FLAGS () RFC822.SIZE 1024)\r\n")
+            self.send(b"* 2 FETCH (" + body + b" UID " + n + b" FLAGS () RFC822.SIZE 1024)\r\n")
 
 
 class ReaderTest(unittest.TestCase):
@@ -115,6 +131,7 @@ class ReaderTest(unittest.TestCase):
     def setUp(self):
         FakeImap.log.clear()
         FakeImap.search_mode = "ok"
+        reader._header_cache.clear()
         self.acc = account.Account(
             "127.0.0.1", self.server.server_address[1], "u@example.com", "pw1")
         plain = lambda host, port, ssl_context, timeout: imaplib.IMAP4(host, port, timeout=5)
@@ -127,7 +144,9 @@ class ReaderTest(unittest.TestCase):
         return [x for x in FakeImap.log if word in x[0]]
 
     def test_folders(self):
-        self.assertEqual(reader.folders(), ["INBOX", "개인 & 메일함"])
+        rows = reader.folders()
+        self.assertEqual([r["name"] for r in rows], ["INBOX", "개인 & 메일함", "Sent", "Drafts"])
+        self.assertEqual((rows[0]["messages"], rows[0]["unread"]), (2, 1))
 
     def test_list_newest_first_with_korean_headers(self):
         rows = reader.find()["messages"]
@@ -151,6 +170,59 @@ class ReaderTest(unittest.TestCase):
                 self.assertEqual([r["uid"] for r in result["messages"]], [1])
                 self.assertIn("note", result)
 
+    def test_body_search(self):
+        FakeImap.search_mode = "empty"
+        for field, query, uids in (("body", "펲 확인", [1]), ("body", "쿠폰", []),
+                                   ("all", "쿠폰", [1]), ("all", "본문", [2])):
+            with self.subTest(field=field, query=query):
+                rows = reader.find(query=query, field=field)["messages"]
+                self.assertEqual([r["uid"] for r in rows], uids)
+        self.assertIn("펲 확인", reader.find(query="펲", field="body")["messages"][0]["snippet"])
+
+    def test_headers_fetched_once_but_flags_refreshed(self):
+        self.assertTrue(reader.find()["messages"][0]["unread"])
+        FakeImap.log.clear()
+        self.assertFalse(reader.find()["messages"][0]["unread"])
+        self.assertEqual(self.commands(b"HEADER"), [])
+
+    def test_thread_joins_received_and_sent(self):
+        for uid, folder in ((2, "INBOX"), (7, "Sent")):
+            with self.subTest(folder):
+                rows = reader.thread(uid, folder)["messages"]
+                self.assertEqual([(r["folder"], r["uid"]) for r in rows], [("INBOX", 2), ("Sent", 7)])
+        self.assertIn(b"SINCE 28-Nov-2026 BEFORE 28-Jan-2027", self.commands(b"SEARCH")[0][0])
+        self.assertEqual(reader.thread(1)["total"], 1)
+        with self.assertRaises(MailError):
+            reader.thread(99)
+        self.assertFalse(any(k.startswith("_") for k in rows[0]))
+
+    def saved_draft(self):
+        (cmd, raw), = self.commands(b"APPEND")
+        self.assertTrue(cmd.startswith(b'APPEND "Drafts" (\\Draft \\Seen)'), cmd)
+        return reader.parse(raw)
+
+    def test_new_draft(self):
+        reader.save_draft("안녕하세요", to="김하늘 <k@example.com>", subject="견적 문의", cc="c@example.com")
+        msg = self.saved_draft()
+        self.assertEqual((msg["To"].addresses[0].display_name, msg["Subject"], msg["Cc"], msg["From"]),
+                         ("김하늘", "견적 문의", "c@example.com", "u@example.com"))
+        self.assertEqual(reader.body_and_attachments(msg)[0], "안녕하세요")
+        self.assertIn("@example.com>", msg["Message-ID"])
+
+    def test_reply_draft_links_and_quotes_original(self):
+        reader.save_draft("확인했습니다", reply_to_uid=2)
+        msg = self.saved_draft()
+        self.assertEqual((msg["To"], msg["Subject"], msg["In-Reply-To"]),
+                         ("b@example.com", "RE: 날것 한글", "<two@example.com>"))
+        text = reader.body_and_attachments(msg)[0]
+        self.assertTrue(text.startswith("확인했습니다") and text.endswith("본문"), text)
+
+    def test_draft_rejects_header_injection(self):
+        for args in ({"to": "a@example.com\r\nBcc: x@example.com"}, {"subject": "a\nBcc: x@example.com"}):
+            with self.subTest(args), self.assertRaises(MailError):
+                reader.save_draft("x", **args)
+        self.assertEqual(self.commands(b"APPEND"), [])
+
     def test_read(self):
         msg = reader.read(1)
         self.assertEqual(msg["body"], "안녕하세요\n펲 확인")
@@ -170,6 +242,9 @@ class ReaderTest(unittest.TestCase):
     def test_never_changes_mailbox(self):
         reader.find(query="쿠폰")
         reader.read(1)
+        reader.find(query="없는말", field="all")
+        reader.thread(1)
+        reader.folders()
         with mock.patch.object(attachments, "save"):
             reader.save_attachment(1, 1)
         sent = b" ".join(cmd for cmd, _ in FakeImap.log)
