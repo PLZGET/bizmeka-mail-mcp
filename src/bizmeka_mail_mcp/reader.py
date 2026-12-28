@@ -15,7 +15,7 @@ from datetime import date
 from html.parser import HTMLParser
 
 from . import account
-from .errors import MailError
+from .errors import LoginRejected, MailError
 
 TIMEOUT = 30
 FALLBACK_SCAN = 1000  # 서버가 못 찾을 때 헤더를 직접 비교할 최근 메일 수
@@ -40,7 +40,7 @@ def login(acc):
             conn.authenticate("PLAIN", lambda _: token)
     except imaplib.IMAP4.error as e:
         conn.shutdown()
-        raise MailError(f"메일 서버가 로그인을 거부했습니다: {e}") from None
+        raise LoginRejected(f"메일 서버가 로그인을 거부했습니다: {e}") from None
     except OSError as e:
         conn.shutdown()
         raise MailError(f"로그인 중 연결이 끊겼습니다: {e}") from e

@@ -10,8 +10,10 @@ import threading
 import unittest
 from unittest import mock
 
-from bizmeka_mail_mcp import account, cli, reader
-from bizmeka_mail_mcp.errors import MailError
+from rich.console import Console
+
+from bizmeka_mail_mcp import account, cli, reader, ui
+from bizmeka_mail_mcp.errors import LoginRejected, MailError
 
 
 def cp949(text, label):
@@ -174,27 +176,56 @@ class ReaderTest(unittest.TestCase):
 
 
 class SetupTest(unittest.TestCase):
-    def run_setup(self, password, login=None):
-        with mock.patch("builtins.input", return_value="u@example.com"), \
-                mock.patch.object(cli.getpass, "getpass", return_value=password), \
+    def run_setup(self, password, login=None, user="u@example.com"):
+        out = io.TextIOWrapper(io.BytesIO(), encoding="cp949")  # 이모지를 못 쓰는 환경
+        with mock.patch("builtins.input", return_value=user), \
+                mock.patch.object(ui, "read_password", return_value=password), \
                 mock.patch.object(reader, "login", login or mock.Mock()) as login, \
                 mock.patch.object(reader, "close"), \
                 mock.patch.object(account, "save") as save, \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(out):
             code = cli.main(["setup", "--host", "imap.example.com"])
+        out.flush()
+        if password:
+            self.assertNotIn(password, out.buffer.getvalue().decode("cp949"))
         return code, login, save
 
     def test_success_saves_custom_host(self):
         code, _, save = self.run_setup("abc123")
         self.assertEqual((code, save.call_args[0][0].host), (0, "imap.example.com"))
 
-    def test_broken_paste_never_reaches_server(self):
-        code, login, save = self.run_setup("\x16")
-        self.assertEqual((code, login.called, save.called), (1, False, False))
+    def test_incomplete_input_never_reaches_server(self):
+        for password, user in (("", "u@example.com"), ("abc123", "u")):
+            with self.subTest(user=user):
+                code, login, save = self.run_setup(password, user=user)
+                self.assertEqual((code, login.called, save.called), (1, False, False))
 
-    def test_rejected_login_is_not_saved(self):
-        code, _, save = self.run_setup("abc123", mock.Mock(side_effect=MailError("거부")))
-        self.assertEqual((code, save.called), (1, False))
+    def test_failed_login_is_not_saved(self):
+        for error in (LoginRejected("거부"), MailError("연결 실패")):
+            with self.subTest(error):
+                code, _, save = self.run_setup("abc123", mock.Mock(side_effect=error))
+                self.assertEqual((code, save.called), (1, False))
+
+
+class PasswordInputTest(unittest.TestCase):
+    def read(self, keys, clipboard=""):
+        console = Console(file=io.StringIO())
+        with mock.patch.object(ui.msvcrt, "getwch", side_effect=list(keys)), \
+                mock.patch.object(ui, "clipboard_text", return_value=clipboard):
+            return ui.read_password(console), console.file.getvalue()
+
+    def test_masks_and_edits(self):
+        password, shown = self.read("ab\bc\xe0Kd\r")
+        self.assertEqual(password, "acd")
+        self.assertEqual(shown, "••\b \b••\n")
+
+    def test_ctrl_v_pastes_clipboard(self):
+        password, shown = self.read("\x16\r", "pw12\r\n")
+        self.assertEqual((password, shown), ("pw12", "••••\n"))
+
+    def test_ctrl_c_cancels(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.read("ab\x03")
 
 
 class AccountTest(unittest.TestCase):

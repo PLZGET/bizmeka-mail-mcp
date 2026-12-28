@@ -6,40 +6,47 @@ bizmeka-mail-mcp logout   저장된 계정 삭제
 """
 
 import argparse
-import getpass
 import sys
 
 from . import account, reader
-from .errors import MailError
+from .errors import LoginRejected, MailError
 
 DEFAULT_HOST = "ezmail.bizmeka.com"
 DEFAULT_PORT = 993
 
 
 def setup(host, port):
-    print(f"메일 연결 설정 ({host}:{port})")
-    if host == DEFAULT_HOST:
-        print("웹메일 로그인 비밀번호가 아니라 'POP3/IMAP 비밀번호'를 입력하세요.")
-        print("웹메일 > 환경설정 > 부가기능 설정 > POP3/IMAP 비밀번호 변경\n")
-    user = input("메일 주소 전체: ").strip()
-    password = getpass.getpass("비밀번호 (화면에 표시되지 않음): ")
-    if not user or not password:
-        print("\n입력이 비어 있어 중단했습니다. 저장된 것은 없습니다.")
-        return 1
-    if not password.isprintable():
-        # Windows 의 getpass 는 Ctrl+V 를 붙여넣기가 아닌 제어 문자로 받는다.
-        print("\n붙여넣기가 제대로 되지 않았습니다. 비밀번호를 키보드로 직접 입력해 주세요.")
-        print("서버에는 접속하지 않았고 저장된 것도 없습니다.")
-        return 1
-    print(f"입력된 글자 수: {len(password)}\n\n확인 중...")
-    acc = account.Account(host, port, user, password)
+    from . import ui
+
+    console = ui.make_console()
+    ui.header(console, host, port, bizmeka=host == DEFAULT_HOST)
     try:
-        reader.close(reader.login(acc))
+        ui.ask(console, "메일 주소")
+        user = input().strip()
+        ui.ask(console, "비밀번호 ")
+        password = ui.read_password(console)
+        console.print()
+        if "@" not in user or not password:
+            ui.failure(console, "메일 주소 전체와 비밀번호를 모두 입력해 주세요.",
+                       "주소는 name@company.co.kr 처럼 @ 뒤까지 입력합니다.")
+            return 1
+        acc = account.Account(host, port, user, password)
+        with console.status(f"로그인 확인 중 [dim]({len(password)}자 입력됨)[/]"):
+            reader.close(reader.login(acc))
+    except KeyboardInterrupt:
+        console.print("\n\n  취소했습니다. 저장한 것은 없습니다.\n")
+        return 1
+    except LoginRejected as e:
+        ui.failure(console, str(e),
+                   f"입력한 비밀번호는 {len(password)}자입니다. 실제 글자 수와 같은지 보세요.",
+                   "웹메일 로그인 비밀번호와 다를 수 있습니다.",
+                   "여러 번 틀리면 계정이 잠길 수 있습니다.")
+        return 1
     except MailError as e:
-        print(f"\n실패: {e}\n저장하지 않았습니다. 여러 번 틀리면 계정이 잠길 수 있습니다.")
+        ui.failure(console, str(e), f"회사 네트워크가 {port} 포트를 막는지 확인하세요.")
         return 1
     account.save(acc)
-    print("\n성공: 로그인을 확인하고 Windows 자격 증명 관리자에 저장했습니다.")
+    ui.success(console, user)
     return 0
 
 

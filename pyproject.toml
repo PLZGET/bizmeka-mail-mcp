@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bizmeka-mail-mcp"
-version = "0.1.1"
+version = "0.2.0"
 description = "비즈메카 메일을 읽기 전용으로 조회하는 비공식 MCP 서버 (Windows)"
 readme = "README.md"
 license = "MIT"
@@ -13,6 +13,7 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.26,<2",
     "pywin32>=311; sys_platform == 'win32'",
+    "rich>=13.9",
 ]
 classifiers = ["Operating System :: Microsoft :: Windows"]
 
