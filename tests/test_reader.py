@@ -6,13 +6,15 @@ import imaplib
 import io
 import re
 import socketserver
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from rich.console import Console
 
-from bizmeka_mail_mcp import account, cli, reader, ui
+from bizmeka_mail_mcp import account, attachments, cli, reader, ui
 from bizmeka_mail_mcp.errors import LoginRejected, MailError
 
 
@@ -152,14 +154,24 @@ class ReaderTest(unittest.TestCase):
     def test_read(self):
         msg = reader.read(1)
         self.assertEqual(msg["body"], "안녕하세요\n펲 확인")
-        self.assertEqual(msg["attachments"], ["a.pdf"])
+        self.assertEqual([(a["index"], a["name"]) for a in msg["attachments"]], [(1, "a.pdf")])
         self.assertEqual(reader.read(2)["body"], "본문")
         with self.assertRaises(MailError):
             reader.read(99)
 
+    def test_save_attachment(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(attachments, "SAVE_DIR", Path(d) / "x"):
+            saved = Path(reader.save_attachment(1, 1)["path"])
+            self.assertEqual((saved.name, saved.read_bytes()), ("a.pdf", b"xx"))
+            for index in (0, 2):
+                with self.assertRaises(MailError):
+                    reader.save_attachment(1, index)
+
     def test_never_changes_mailbox(self):
         reader.find(query="쿠폰")
         reader.read(1)
+        with mock.patch.object(attachments, "save"):
+            reader.save_attachment(1, 1)
         sent = b" ".join(cmd for cmd, _ in FakeImap.log)
         self.assertIn(b"EXAMINE", sent)
         for word in (b"SELECT", b"STORE", b"EXPUNGE", b"MOVE", b"COPY", b"APPEND", b" BODY[", b"(BODY["):
@@ -173,6 +185,45 @@ class ReaderTest(unittest.TestCase):
         reader.close(reader.login(self.acc))
         self.assertEqual(self.commands(b"LOGIN "), [])
         self.assertEqual(self.commands(b"AUTHENTICATE")[0][1], "\0u@example.com\0비번1".encode())
+
+
+class AttachmentTest(unittest.TestCase):
+    def test_korean_names(self):
+        encoded = cp949("견적 펲.xlsx", "euc-kr")
+        headers = (
+            f'filename="{encoded}"'.encode(),
+            b"filename*=UTF-8''%EA%B2%AC%EC%A0%81%20%ED%8E%B2.xlsx",
+            'filename="견적 펲.xlsx"'.encode("cp949"),
+            'filename="견적 펲.xlsx"'.encode(),
+        )
+        for value in headers:
+            with self.subTest(value):
+                raw = (b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n"
+                       b"Content-Type: application/octet-stream\r\nContent-Disposition: attachment; "
+                       + value + b"\r\n\r\nxx\r\n--B--\r\n")
+                _, files = reader.body_and_attachments(reader.parse(raw))
+                self.assertEqual([name for name, _ in files], ["견적 펲.xlsx"])
+
+    def test_unsafe_names_stay_in_folder(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(attachments, "SAVE_DIR", Path(d)):
+            for name in ("../../a.txt", "C:\\x\\b.txt", "..", "nul.txt", "a:b.txt", "긴" * 300 + ".pdf"):
+                with self.subTest(name[:20]):
+                    path = attachments.save(name, b"1")
+                    self.assertEqual(path.parent, Path(d))
+                    self.assertTrue(path.is_file())
+
+    def test_never_overwrites(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(attachments, "SAVE_DIR", Path(d)):
+            paths = [attachments.save("a.txt", c) for c in (b"1", b"2")]
+            self.assertEqual([p.name for p in paths], ["a.txt", "a (2).txt"])
+            self.assertEqual([p.read_bytes() for p in paths], [b"1", b"2"])
+
+    def test_blocks_executables(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(attachments, "SAVE_DIR", Path(d)):
+            for name in ("a.exe", "견적서.pdf.JS", "a.bat. ", "a.lnk"):
+                with self.subTest(name), self.assertRaises(MailError):
+                    attachments.save(name, b"1")
+            self.assertEqual(list(Path(d).iterdir()), [])
 
 
 class SetupTest(unittest.TestCase):

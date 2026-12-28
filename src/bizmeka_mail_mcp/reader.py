@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from datetime import date
 from html.parser import HTMLParser
 
-from . import account
+from . import account, attachments
 from .errors import LoginRejected, MailError
 
 TIMEOUT = 30
@@ -172,15 +172,30 @@ def part_text(part):
         return data.decode("utf-8", "replace")
 
 
+def part_name(part):
+    # 인코딩 표시 없이 한글을 그대로 넣은 헤더는 email 모듈이 글자를 버리므로 직접 읽는다.
+    for key, value in part.raw_items():
+        if key.lower() in ("content-disposition", "content-type") and not value.isascii():
+            raw = value.encode("utf-8", "surrogateescape")
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw.decode("cp949", "replace")
+            if m := re.search(r'name="?([^";\r\n]+)', text):
+                return m[1].strip()
+    return part.get_filename()
+
+
 def body_and_attachments(msg):
+    """본문 텍스트와 [(이름, 첨부 part)] 를 돌려준다."""
     plain, html, files = [], [], []
     for part in msg.walk():
         if part.is_multipart():
             continue
-        name = part.get_filename()
+        name = part_name(part)
         ctype = part.get_content_type()
         if name or part.get_content_disposition() == "attachment":
-            files.append(name or f"(이름 없음, {ctype})")
+            files.append((name or f"이름 없음.{part.get_content_subtype()}", part))
         elif ctype == "text/plain":
             plain.append(part_text(part))
         elif ctype == "text/html":
@@ -308,13 +323,21 @@ def find(folder="INBOX", query="", field="subject", since="", before="",
         }
 
 
-def read(uid, folder="INBOX", max_chars=20000):
+def _content(part):
+    return part.get_payload(decode=True) or b""
+
+
+def _message(uid, folder):
     with session(folder) as conn:
         typ, data = conn.uid("FETCH", str(int(uid)), "(BODY.PEEK[])")
     raw = next((d[1] for d in data if isinstance(d, tuple)), None)
     if typ != "OK" or raw is None:
         raise MailError(f"메일을 찾을 수 없습니다: {folder} / UID {uid}")
-    msg = parse(raw)
+    return parse(raw)
+
+
+def read(uid, folder="INBOX", max_chars=20000):
+    msg = _message(uid, folder)
     text, files = body_and_attachments(msg)
     max_chars = max(1, max_chars)
     return {
@@ -325,7 +348,20 @@ def read(uid, folder="INBOX", max_chars=20000):
         "to": header(msg, "To"),
         "cc": header(msg, "Cc"),
         "subject": header(msg, "Subject"),
-        "attachments": files,
+        "attachments": [
+            {"index": i, "name": name, "size_kb": round(len(_content(part)) / 1024, 1)}
+            for i, (name, part) in enumerate(files, 1)
+        ],
         "body": text[:max_chars],
         "truncated": len(text) > max_chars,
     }
+
+
+def save_attachment(uid, index, folder="INBOX"):
+    _, files = body_and_attachments(_message(uid, folder))
+    if not 1 <= index <= len(files):
+        raise MailError(f"첨부파일 번호가 잘못됐습니다. 이 메일의 첨부파일은 {len(files)}개입니다.")
+    name, part = files[index - 1]
+    data = _content(part)
+    path = attachments.save(name, data)
+    return {"path": str(path), "size_kb": round(len(data) / 1024, 1)}
