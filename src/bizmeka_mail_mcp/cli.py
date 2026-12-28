@@ -21,9 +21,9 @@ def setup(host, port):
     console = ui.make_console()
     ui.header(console, host, port, bizmeka=host == DEFAULT_HOST)
     try:
-        ui.ask(console, "메일 주소")
+        ui.ask(console, "메일 주소:")
         user = input().strip()
-        ui.ask(console, "비밀번호 ")
+        ui.ask(console, "비밀번호: ")
         password = ui.read_password(console)
         console.print()
         if "@" not in user or not password:
