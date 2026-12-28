@@ -89,6 +89,16 @@ bizmeka-mail-mcp setup --host imap.example.com --port 993
 | 서버에 연결하지 못했습니다 | 회사 네트워크가 993 포트를 막는지 확인하세요. |
 | 해외에서 안 됩니다 | 웹메일의 `환경설정 > 접속 허용국가 설정`을 확인하세요. |
 
+해결되지 않으면 [Issues](https://github.com/PLZGET/bizmeka-mail-mcp/issues)에 오류 문구를 남겨 주세요. 누구나 볼 수 있으니 비밀번호와 메일 내용은 적지 마세요.
+
+## 업데이트
+
+```powershell
+uv tool install --reinstall https://github.com/PLZGET/bizmeka-mail-mcp/archive/refs/heads/main.zip
+```
+
+저장한 계정은 그대로 유지됩니다.
+
 ## 삭제
 
 ```powershell
