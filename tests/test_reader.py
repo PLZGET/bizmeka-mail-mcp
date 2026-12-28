@@ -1,0 +1,216 @@
+"""가짜 IMAP 서버로 읽기 동작을 확인한다. 실제 계정이나 네트워크는 쓰지 않는다."""
+
+import base64
+import contextlib
+import imaplib
+import io
+import re
+import socketserver
+import threading
+import unittest
+from unittest import mock
+
+from bizmeka_mail_mcp import account, cli, reader
+from bizmeka_mail_mcp.errors import MailError
+
+
+def cp949(text, label):
+    return f"=?{label}?B?{base64.b64encode(text.encode('cp949')).decode()}?="
+
+
+MAILS = {
+    1: (
+        f"From: {cp949('홍길동', 'ks_c_5601-1987')} <a@example.com>\r\n"
+        f"To: me@example.com\r\nSubject: {cp949('쿠폰 펲 안내', 'euc-kr')}\r\n"
+        "Date: Mon, 28 Dec 2026 09:00:00 +0900\r\nMIME-Version: 1.0\r\n"
+        "Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n"
+        "Content-Type: text/html; charset=euc-kr\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+        "<style>x{}</style><p>안녕하세요</p><p>펲 확인</p>\r\n--B\r\n"
+        "Content-Type: application/pdf\r\n"
+        'Content-Disposition: attachment; filename="a.pdf"\r\n\r\nxx\r\n--B--\r\n'
+    ).encode("cp949"),
+    2: (
+        b"From: b@example.com\r\nTo: me@example.com\r\nSubject: " + "날것 한글".encode("cp949")
+        + b"\r\nDate: Mon, 28 Dec 2026 10:00:00 +0900\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\n" + "본문".encode()
+    ),
+}
+
+
+class FakeImap(socketserver.StreamRequestHandler):
+    log = []
+    search_mode = "ok"  # ok | bad(문자셋 거부) | empty(한글을 못 찾음)
+
+    def send(self, data):
+        self.wfile.write(data)
+        self.wfile.flush()
+
+    def handle(self):
+        self.send(b"* OK ready\r\n")
+        while line := self.rfile.readline():
+            tag, cmd = line.rstrip(b"\r\n").split(b" ", 1)
+            literal = None
+            if cmd.startswith(b"AUTHENTICATE"):
+                self.send(b"+ \r\n")
+                literal = base64.b64decode(self.rfile.readline())
+            elif size := re.search(rb"\{(\d+)\}$", cmd):
+                self.send(b"+ go\r\n")
+                literal = self.rfile.read(int(size[1]))
+                self.rfile.readline()
+            self.log.append((cmd, literal))
+            if cmd.startswith(b"LOGOUT"):
+                self.send(b"* BYE\r\n")  # 비즈메카처럼 완료 응답 없이 끊는다
+                return
+            if b"SEARCH" in cmd and literal and self.search_mode == "bad":
+                self.send(tag + b" BAD charset\r\n")
+                continue
+            self.reply(cmd, literal)
+            self.send(tag + b" OK done\r\n")
+
+    def reply(self, cmd, literal):
+        if cmd.startswith(b"CAPABILITY"):
+            self.send(b"* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n")
+        elif cmd.startswith(b"LIST"):
+            name = reader.encode_utf7("개인 & 메일함").encode()
+            self.send(b'* LIST () "/" "INBOX"\r\n* LIST () "/" "' + name + b'"\r\n')
+        elif cmd.startswith(b"EXAMINE"):
+            self.send(b"* 2 EXISTS\r\n")
+        elif b"SEARCH" in cmd:
+            found = b" 1 2" if not literal else b" 1" if self.search_mode == "ok" else b""
+            self.send(b"* SEARCH" + found + b"\r\n")
+        elif b"FETCH" in cmd:
+            for uid in map(int, re.search(rb"FETCH ([\d,]+)", cmd)[1].split(b",")):
+                if uid in MAILS:
+                    self.fetch(uid, b"HEADER" in cmd)
+
+    def fetch(self, uid, header_only):
+        n, raw = b"%d" % uid, MAILS[uid]
+        if not header_only:
+            self.send(b"* " + n + b" FETCH (UID " + n + b" BODY[] {%d}\r\n" % len(raw) + raw + b")\r\n")
+            return
+        head = raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
+        body = b"BODY[HEADER.FIELDS (FROM)] {%d}\r\n" % len(head) + head
+        if uid == 1:  # 메타데이터가 본문 앞에 오는 서버와 뒤에 오는 서버 모두 확인
+            self.send(b"* 1 FETCH (UID 1 FLAGS (\\Seen) RFC822.SIZE 2048 " + body + b")\r\n")
+        else:
+            self.send(b"* 2 FETCH (" + body + b" UID 2 FLAGS () RFC822.SIZE 1024)\r\n")
+
+
+class ReaderTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), FakeImap)
+        cls.server.daemon_threads = True
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        FakeImap.log.clear()
+        FakeImap.search_mode = "ok"
+        self.acc = account.Account(
+            "127.0.0.1", self.server.server_address[1], "u@example.com", "pw1")
+        plain = lambda host, port, ssl_context, timeout: imaplib.IMAP4(host, port, timeout=5)
+        for p in (mock.patch.object(account, "load", lambda: self.acc),
+                  mock.patch.object(reader.imaplib, "IMAP4_SSL", plain)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def commands(self, word):
+        return [x for x in FakeImap.log if word in x[0]]
+
+    def test_folders(self):
+        self.assertEqual(reader.folders(), ["INBOX", "개인 & 메일함"])
+
+    def test_list_newest_first_with_korean_headers(self):
+        rows = reader.find()["messages"]
+        self.assertEqual([(r["uid"], r["unread"], r["size_kb"]) for r in rows],
+                         [(2, True, 1.0), (1, False, 2.0)])
+        self.assertEqual([r["subject"] for r in rows], ["날것 한글", "쿠폰 펲 안내"])
+        self.assertEqual(rows[1]["from"], "홍길동 <a@example.com>")
+
+    def test_korean_search(self):
+        result = reader.find("개인 & 메일함", "쿠폰", since="2026-12-01")
+        cmd, literal = self.commands(b"SEARCH")[0]
+        self.assertEqual(literal, "쿠폰".encode())
+        self.assertIn(b"SINCE 01-Dec-2026 SUBJECT", cmd)
+        self.assertEqual(result["total"], 1)
+
+    def test_search_fallback(self):
+        for mode in ("bad", "empty"):
+            with self.subTest(mode):
+                FakeImap.search_mode = mode
+                result = reader.find(query="쿠폰")
+                self.assertEqual([r["uid"] for r in result["messages"]], [1])
+                self.assertIn("note", result)
+
+    def test_read(self):
+        msg = reader.read(1)
+        self.assertEqual(msg["body"], "안녕하세요\n펲 확인")
+        self.assertEqual(msg["attachments"], ["a.pdf"])
+        self.assertEqual(reader.read(2)["body"], "본문")
+        with self.assertRaises(MailError):
+            reader.read(99)
+
+    def test_never_changes_mailbox(self):
+        reader.find(query="쿠폰")
+        reader.read(1)
+        sent = b" ".join(cmd for cmd, _ in FakeImap.log)
+        self.assertIn(b"EXAMINE", sent)
+        for word in (b"SELECT", b"STORE", b"EXPUNGE", b"MOVE", b"COPY", b"APPEND", b" BODY[", b"(BODY["):
+            self.assertNotIn(word, sent)
+
+    def test_login_tries_one_method(self):
+        reader.close(reader.login(self.acc))
+        self.assertEqual((len(self.commands(b"LOGIN")), len(self.commands(b"AUTHENTICATE"))), (1, 0))
+        FakeImap.log.clear()
+        self.acc.password = "비번1"
+        reader.close(reader.login(self.acc))
+        self.assertEqual(self.commands(b"LOGIN "), [])
+        self.assertEqual(self.commands(b"AUTHENTICATE")[0][1], "\0u@example.com\0비번1".encode())
+
+
+class SetupTest(unittest.TestCase):
+    def run_setup(self, password, login=None):
+        with mock.patch("builtins.input", return_value="u@example.com"), \
+                mock.patch.object(cli.getpass, "getpass", return_value=password), \
+                mock.patch.object(reader, "login", login or mock.Mock()) as login, \
+                mock.patch.object(reader, "close"), \
+                mock.patch.object(account, "save") as save, \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = cli.main(["setup", "--host", "imap.example.com"])
+        return code, login, save
+
+    def test_success_saves_custom_host(self):
+        code, _, save = self.run_setup("abc123")
+        self.assertEqual((code, save.call_args[0][0].host), (0, "imap.example.com"))
+
+    def test_broken_paste_never_reaches_server(self):
+        code, login, save = self.run_setup("\x16")
+        self.assertEqual((code, login.called, save.called), (1, False, False))
+
+    def test_rejected_login_is_not_saved(self):
+        code, _, save = self.run_setup("abc123", mock.Mock(side_effect=MailError("거부")))
+        self.assertEqual((code, save.called), (1, False))
+
+
+class AccountTest(unittest.TestCase):
+    def test_roundtrip(self):
+        with mock.patch.object(account, "TARGET", "bizmeka-mail-mcp:selftest"):
+            acc = account.Account("imap.example.com", 993, "t@example.com", "가짜Pw!1")
+            account.save(acc)
+            try:
+                self.assertEqual(account.load(), acc)
+            finally:
+                self.assertTrue(account.delete())
+            self.assertFalse(account.delete())
+            with self.assertRaises(MailError):
+                account.load()
+        self.assertNotIn("가짜Pw!1", repr(acc))
+
+
+if __name__ == "__main__":
+    unittest.main()
