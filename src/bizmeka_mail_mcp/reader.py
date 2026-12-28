@@ -18,7 +18,7 @@ from . import account
 from .errors import MailError
 
 TIMEOUT = 30
-FALLBACK_SCAN = 500  # 서버 검색이 안 될 때 제목/보낸사람을 직접 훑을 최근 메일 수
+FALLBACK_SCAN = 1000  # 서버가 못 찾을 때 헤더를 직접 비교할 최근 메일 수
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 HEADER_ITEMS = "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE)])"
 
@@ -294,7 +294,7 @@ def find(folder="INBOX", query="", field="subject", since="", before="",
         if uids:
             return {"total": len(uids), "messages": _headers(conn, uids[-limit:])}
 
-        # 서버가 검색을 거부하거나 한글을 못 찾는 경우에 대비해 헤더를 직접 비교한다.
+        # 비즈메카는 SUBJECT/TEXT 검색에 항상 0건을 돌려주므로 헤더를 직접 비교한다.
         recent = _uids(conn, criteria or ["ALL"])[-FALLBACK_SCAN:]
         rows = _headers(conn, recent)
         cols = ["subject", "from", "to"] if field == "all" else [field]

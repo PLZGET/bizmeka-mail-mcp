@@ -35,7 +35,9 @@ def find_messages(
 ) -> dict:
     """메일 목록을 최신순으로 돌려준다. query 를 비우면 최근 메일 목록이다.
 
-    field: subject(제목), from(보낸사람), to(받는사람), all(본문 포함 전체)
+    field: subject(제목), from(보낸사람), to(받는사람), all(전체)
+    비즈메카는 본문 검색을 지원하지 않아 all 도 제목/보낸사람/받는사람만 찾는다.
+    본문에서 찾으려면 since/before 로 기간을 좁힌 뒤 read_message 로 읽어 확인한다.
     since/before: YYYY-MM-DD. since 는 그날을 포함하고 before 는 그날을 포함하지 않는다.
     limit: 최대 100
     """

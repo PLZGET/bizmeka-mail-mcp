@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bizmeka-mail-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "비즈메카 메일을 읽기 전용으로 조회하는 비공식 MCP 서버 (Windows)"
 readme = "README.md"
 license = "MIT"
